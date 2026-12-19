@@ -35,6 +35,7 @@
 const int NUM_ENGINES = 8;  // 총 PE 쌍 개수(dispatcher-comp)
 const int CHUNKS_PER_ENGINE_PER_PASS = 32;                          // 엔진당 한 pass에 처리하는 청크 수
 const int CHUNKS_PER_PASS = NUM_ENGINES * CHUNKS_PER_ENGINE_PER_PASS; // 1 pass = 256 청크
+const uint64_t MAX_CHUNKS = 4ull << 20;   // 입력 포트 8개 x HBM PC 1개(512 MiB) = 4 GiB = 청크 4M 개
 
 static const uint32_t SW_IV[8] = {
     0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
@@ -66,7 +67,7 @@ static inline void sw_round_function(uint32_t state[16], uint32_t m[16]) {
     sw_g(state, 1, 5, 9, 13, m[2], m[3]);
     sw_g(state, 2, 6, 10, 14, m[4], m[5]);
     sw_g(state, 3, 7, 11, 15, m[6], m[7]);
-    
+
     sw_g(state, 0, 5, 10, 15, m[8], m[9]);
     sw_g(state, 1, 6, 11, 12, m[10], m[11]);
     sw_g(state, 2, 7, 8, 13, m[12], m[13]);
@@ -81,7 +82,7 @@ static inline void sw_permute(uint32_t m[16]) {
     memcpy(m, permuted, sizeof(permuted));
 }
 
-static inline void sw_compress(const uint32_t chaining_value[8], const uint32_t block_words[16], 
+static inline void sw_compress(const uint32_t chaining_value[8], const uint32_t block_words[16],
                                uint64_t counter, uint32_t block_len, uint32_t flags, uint32_t out[16]) {
     uint32_t state[16] = {
         chaining_value[0], chaining_value[1], chaining_value[2], chaining_value[3],
@@ -90,7 +91,7 @@ static inline void sw_compress(const uint32_t chaining_value[8], const uint32_t 
         (uint32_t)counter, (uint32_t)(counter >> 32),
         block_len, flags
     };
-    
+
     uint32_t block[16];
     memcpy(block, block_words, sizeof(block));
 
@@ -138,7 +139,7 @@ void sw_blake3_segment(const std::vector<uint32_t>& input_data,
             if (b == 15) flags |= CHUNK_END;
 
             uint32_t out16[16];
-            // ① 데이터는 전역 위치에서, ② counter는 세그먼트 내 인덱스 c 로
+            // 데이터는 전역 위치에서, counter는 세그먼트 내 인덱스 c 로
             sw_compress(current_cv, input_data.data() + (((chunk_base + c) * 16 + b) * 16), c, 64, flags, out16);
             for (int i = 0; i < 8; i++) current_cv[i] = out16[i];
         }
@@ -199,7 +200,7 @@ int main(int argc, char** argv) {
     //**************//"<Full Arg>",  "<Short Arg>", "<Description>", "<Default>"
     parser.addSwitch("--xclbin_file", "-x", "input binary file string", "");
     parser.addSwitch("--device_id", "-d", "device index", "0");
-    parser.addSwitch("--num_chunks", "-n", "number of chunks to process (multiple of 256, and of NUM_ENGINES*S)", std::to_string(2 * CHUNKS_PER_PASS));
+    parser.addSwitch("--num_chunks", "-n", "number of chunks to process (multiple of 256, <= 4194304 = 4 GiB; N/8 and S must divide one another)", std::to_string(2 * CHUNKS_PER_PASS));
     parser.addSwitch("--chunks_per_segment", "-s", "chunks per segment (power of two, 4 <= S <= 1024)", "4");
     parser.parse(argc, argv);
 
@@ -207,11 +208,17 @@ int main(int argc, char** argv) {
     std::string binaryFile = parser.value("xclbin_file");
     int device_index = stoi(parser.value("device_id"));
     uint64_t num_chunks = stoull(parser.value("num_chunks"));
-    uint32_t chunks_per_segment = (uint32_t)stoul(parser.value("chunks_per_segment"));
+    uint64_t chunks_per_segment = stoull(parser.value("chunks_per_segment")); // num_chunks 처럼 64비트로 읽어 검사하고, 커널에는 32비트로 넘긴다. (입력 범위보다 큰 값 그대로 받아서 if문에서 걸러내기 위해서.)
 
     // num_chunks는 CHUNKS_PER_PASS(=NUM_ENGINES*32=256)의 배수 (구조적 요구사항)
     if (num_chunks % CHUNKS_PER_PASS != 0) {
         std::cerr << "Error: num_chunks must be a multiple of " << CHUNKS_PER_PASS << "." << std::endl;
+        return EXIT_FAILURE;
+    }
+
+    // 입력은 4 GiB 까지 (HBM 포트 8개 한계)
+    if (num_chunks > MAX_CHUNKS) {
+        std::cerr << "Error: num_chunks must be <= " << MAX_CHUNKS << " (4 GiB)." << std::endl;
         return EXIT_FAILURE;
     }
 
@@ -222,12 +229,13 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
 
-    // block 배치 제약: 엔진 e의 담당 구간 base = e*(N/NUM_ENGINES)가 S의 배수여야
-    //   세그먼트가 엔진 경계에서 쪼개지지 않고,
-    //   comp_pe의 counter 마스킹(engine_local_chunk_idx & (S-1))이 세그먼트 안 번호가 된다.
-    if (num_chunks % ((uint64_t)NUM_ENGINES * chunks_per_segment) != 0) {
-        std::cerr << "Error: num_chunks must be a multiple of NUM_ENGINES*chunks_per_segment ("
-                  << (uint64_t)NUM_ENGINES * chunks_per_segment << ")." << std::endl;
+    // block 배치 제약: 엔진 몫 N/8 과 S 중 한쪽이 다른 쪽을 나눠야 한다.
+    //   S <= N/8 : 엔진마다 세그먼트 여러 개 (엔진끼리 독립)
+    //   S >  N/8 : 세그먼트 하나를 엔진 S/(N/8) 개가 나눠 가진다 (cv_pe 가 위 레벨에서 엔진끼리 합친다)
+    uint64_t engine_chunks = num_chunks / NUM_ENGINES;
+    if (engine_chunks % chunks_per_segment != 0 && chunks_per_segment % engine_chunks != 0) {
+        std::cerr << "Error: num_chunks/NUM_ENGINES (" << engine_chunks
+                  << ") and chunks_per_segment must divide one another." << std::endl;
         return EXIT_FAILURE;
     }
 
@@ -237,11 +245,11 @@ int main(int argc, char** argv) {
     }
 
     uint64_t num_passes = num_chunks / CHUNKS_PER_PASS;
-    uint64_t blocks_per_pe = num_passes * 512; // 한 PE당 한 패스에 512개 블락 처리(32개 청크)
+    uint64_t blocks_per_pe = num_passes * 512; // PE 하나가 받는 블록 수 (pass 마다 512 블록 = 32 청크 x 16)
     uint64_t total_blocks = num_chunks * 16;
     uint64_t num_segments = num_chunks / chunks_per_segment; // 출력 해시 개수
 
-    std::cout << "Open the device" << device_index << std::endl;
+    std::cout << "Open the device " << device_index << std::endl;
     auto device = xrt::device(device_index);
     std::cout << "Load the xclbin " << binaryFile << std::endl;
     auto uuid = device.load_xclbin(binaryFile);
@@ -250,7 +258,6 @@ int main(int argc, char** argv) {
 
     std::cout << "Allocate Buffer in Global Memory\n";
     size_t in_size_bytes = sizeof(uint32_t) * 16 * blocks_per_pe; // 4B * 16 = one block size
-    // 이것도 uint64_t로 캐스팅 됨
     size_t out_size_bytes = sizeof(uint32_t) * 8 * num_segments;   // 4B * 8 = one hash
 
     // 커널 인자 인덱스: host_data_in_0..7 = 0..7, host_hash_out = 8
@@ -280,19 +287,19 @@ int main(int argc, char** argv) {
 
     printf("[Host] Generating Data...\n");
 
-    // [v3 block] global_chunk_idx = e*(N/NUM_ENGINES) + p*32 + c
-    //   in_map_0 = chunk 0 ~ N/8-1 통째로, in_map_1 = chunk N/8 ~ N/4-1 통째로, ...
-    //   엔진끼리 완전히 독립이라 cv_pe가 엔진별 32노드 트리 8개로 돌 수 있다.
+    // global_chunk_idx = e*(N/NUM_ENGINES) + p*32 + c
+    // in_map_0 = chunk 0 ~ N/8-1 통째로, in_map_1 = chunk N/8 ~ N/4-1 통째로, ...
+    // S <= N/8 이면 엔진끼리 독립이고, S > N/8 이면 세그먼트 하나를 엔진 여러 개가 나눠 가져 cv_pe 가 위 레벨에서 합친다.
     for (uint64_t p = 0; p < num_passes; p++) {
         for (int e = 0; e < NUM_ENGINES; e++) {
             for (int c = 0; c < 32; c++) {
-                uint64_t global_chunk_idx = (uint64_t)e * (num_chunks / NUM_ENGINES) + p * 32 + c;
+                uint64_t global_chunk_idx = e * (num_chunks / NUM_ENGINES) + p * 32 + c;
 
                 for (int b = 0; b < 16; b++) {
                     uint64_t local_idx = p * 512 + c * 16 + b;
 
                     for (int w = 0; w < 16; w++) {
-                        uint64_t val = (global_chunk_idx * 16 + b + w) * 0x11223344;
+                        uint32_t val = (uint32_t)((global_chunk_idx * 16 + b + w) * 0x11223344);
                         sw_in[(global_chunk_idx * 16 + b) * 16 + w] = val; // 1차원 평탄화 인덱싱
 
                         if (e == 0) in_map_0[local_idx * 16 + w] = val;
@@ -309,8 +316,9 @@ int main(int argc, char** argv) {
         }
     }
 
+    std::cout << "[Host] Running Software Golden Reference...\n";
     for (uint64_t m = 0; m < num_segments; m++) {
-    sw_blake3_segment(sw_in, m * chunks_per_segment, chunks_per_segment, &sw_out[m * 8]);
+        sw_blake3_segment(sw_in, m * chunks_per_segment, chunks_per_segment, &sw_out[m * 8]);
     }
 
     // Synchronize buffer content with device side
@@ -330,7 +338,7 @@ int main(int argc, char** argv) {
     auto krnl_start = std::chrono::steady_clock::now();
     auto run = krnl(in_bo_0, in_bo_1, in_bo_2, in_bo_3,
                     in_bo_4, in_bo_5, in_bo_6, in_bo_7,
-                    out_bo, num_chunks, chunks_per_segment);
+                    out_bo, (uint32_t)num_chunks, (uint32_t)chunks_per_segment);
     run.wait();
     auto krnl_end = std::chrono::steady_clock::now();
 
@@ -342,19 +350,17 @@ int main(int argc, char** argv) {
     std::chrono::duration<double> h2d_time = h2d_end - h2d_start;
     std::chrono::duration<double> krnl_time = krnl_end - krnl_start;
     std::chrono::duration<double> d2h_time = d2h_end - d2h_start;
-    std::cout << "H2D Transfer Time: " << h2d_time.count() << " s"<<std::endl;
-    std::cout << "Kernel Exec: " << krnl_time.count() << " s" <<std::endl;
-    std::cout << "D2H Transfer Time: " << d2h_time.count() << " s" <<std::endl;
+    std::cout << "H2D Transfer Time: " << h2d_time.count() << " s" << std::endl;
+    std::cout << "Kernel Exec: " << krnl_time.count() << " s" << std::endl;
+    std::cout << "D2H Transfer Time: " << d2h_time.count() << " s" << std::endl;
 
-    std::cout<<std::endl;
-
-    std::cout << "[Host] Running Software Golden Reference...\n";
+    std::cout << std::endl;
 
     // 세그먼트마다 32B 해시 1개. word로 쪼개지 않고 세그먼트당 한 줄로 비교한다
     int errors = 0;
     std::cout << "\n[Result Comparison] num_chunks: " << num_chunks
-               << ", chunks_per_segment: " << chunks_per_segment
-               << ", num_segments: " << num_segments << "\n";
+              << ", chunks_per_segment: " << chunks_per_segment
+              << ", num_segments: " << num_segments << "\n";
     for (uint64_t m = 0; m < num_segments; m++) {
         int mismatch = 0;
         for (int i = 0; i < 8; i++) {
@@ -376,7 +382,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::cout<<std::endl;
+    std::cout << std::endl;
 
     if (errors == 0) {
         std::cout << ">>> TEST PASSED! HW Output perfectly matches SW Golden Reference.\n";
@@ -397,5 +403,5 @@ int main(int argc, char** argv) {
     std::cout << "Effective BW (Total): " << total_effective_bw << " GB/s\n";
     std::cout << "========================================================\n\n";
 
-    return errors;
+    return errors ? EXIT_FAILURE : EXIT_SUCCESS;
 }
